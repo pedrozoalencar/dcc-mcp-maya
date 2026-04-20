@@ -208,13 +208,48 @@ def _resolve_config():
     }
 
 
+def _resolve_mayapy() -> str:
+    """Return the path to ``mayapy`` regardless of the current interpreter.
+
+    Skill worker subprocesses need a Python interpreter that can
+    ``import maya.standalone`` — i.e. ``mayapy``, never ``maya.exe``.
+
+    In Maya standalone / batch mode, ``sys.executable`` already points at
+    ``mayapy``.  In Maya GUI mode (the interactive session), however,
+    ``sys.executable`` is ``maya.exe`` — the GUI binary, which does **not**
+    accept ``mayapy``-style Python args and instead prints its CLI help.
+
+    Passing ``maya.exe`` as the worker interpreter causes the Rust core's
+    skill launcher to open (and leak) a batch of Maya help windows, then
+    fail every tools/call with ``layer:"registry", code:"CANCELLED"``.
+
+    This resolver returns ``mayapy`` from the same Maya install as the
+    current process, falling back to ``sys.executable`` only with a loud
+    warning so the failure surface is still visible instead of silent.
+    """
+    exe = Path(sys.executable).resolve()
+    if exe.stem.lower() == "mayapy":
+        return str(exe)
+    candidate = exe.with_name("mayapy.exe" if sys.platform == "win32" else "mayapy")
+    if candidate.exists():
+        return str(candidate)
+    logger.warning(
+        "Could not locate mayapy next to %s; skill workers will likely fail. "
+        "Set DCC_MCP_PYTHON_EXECUTABLE manually to point at mayapy.",
+        exe,
+    )
+    return str(exe)
+
+
 def _export_worker_env() -> None:
     """Export env vars so skill worker subprocesses use the correct Maya Python.
 
     ``DCC_MCP_PYTHON_EXECUTABLE``
-        Points at the ``mayapy`` interpreter currently running so that
-        ``dcc-mcp-core``'s skill launcher spawns workers with the right
-        Python rather than the ambient ``python`` on ``PATH``.
+        Points at the ``mayapy`` interpreter so ``dcc-mcp-core``'s skill
+        launcher spawns workers with a Python that can actually
+        ``import maya.standalone``.  Resolved via :func:`_resolve_mayapy`
+        because ``sys.executable`` is ``maya.exe`` in GUI mode and the
+        GUI binary is not a valid Python interpreter.
 
     ``DCC_MCP_PYTHON_INIT_SNIPPET``
         A one-liner that initialises Maya standalone inside the worker
@@ -225,7 +260,7 @@ def _export_worker_env() -> None:
 
     See: https://github.com/loonghao/dcc-mcp-maya/issues/63
     """
-    os.environ.setdefault("DCC_MCP_PYTHON_EXECUTABLE", sys.executable)
+    os.environ.setdefault("DCC_MCP_PYTHON_EXECUTABLE", _resolve_mayapy())
     os.environ.setdefault(
         "DCC_MCP_PYTHON_INIT_SNIPPET",
         "import maya.standalone; maya.standalone.initialize(name='python')",
