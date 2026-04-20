@@ -135,8 +135,6 @@ VERSION = _get_version()
 _handle = None
 _menu_name = "DccMcpMenu"
 _restart_lock = threading.Lock()  # prevent overlapping restart calls
-_inproc_dispatcher = None  # MayaUiDispatcher kept alive for scriptJob lifetime
-_inproc_pump = None  # MayaUiPump likewise
 
 
 # ── standalone detection ──────────────────────────────────────────────────────
@@ -275,59 +273,43 @@ def _export_worker_env() -> None:
 
 def _start() -> None:
     """Start the MCP server (called from Maya main thread)."""
-    global _handle, _inproc_dispatcher, _inproc_pump
+    global _handle
     try:
         import dcc_mcp_maya  # noqa: PLC0415
 
         _export_worker_env()
         cfg = _resolve_config()
         _handle = dcc_mcp_maya.start_server(**cfg)
-        _install_inprocess_dispatch()
         _print_startup_info(cfg)
+        if _is_interactive():
+            _schedule_inprocess_dispatch()
     except Exception as exc:
         logger.error("Failed to start MCP server: %s", exc)
         raise
 
 
-def _install_inprocess_dispatch() -> None:
-    """Wire skill tools to run in the live Maya GUI instead of subprocess workers.
+def _schedule_inprocess_dispatch() -> None:
+    """Queue in-process handler installation for after Maya is fully idle.
 
-    When the MCP server receives a ``tools/call`` for a skill tool
-    (e.g. ``maya-primitives.create_cube``), the default dcc-mcp-core
-    handler spawns a ``mayapy`` subprocess that initialises an isolated
-    ``maya.standalone`` session and executes the tool there.  That works
-    for batch/CI but breaks interactive use: the cube ends up in an
-    invisible standalone session, never reaching the user's viewport.
+    Without this, any skill tool invoked via MCP spawns a ``mayapy``
+    subprocess that creates geometry in an isolated ``maya.standalone``
+    session — invisible to the interactive user.  The in-process runner
+    overrides the default handler for every local skill's tools so they
+    execute in the live Maya session instead.
 
-    We override that per-tool by delegating through a Maya-main-thread
-    dispatcher.  See :mod:`dcc_mcp_maya.inprocess_runner` for details.
-    Failures here are logged but non-fatal — the MCP server stays up and
-    tools still respond, just via the upstream subprocess path.
+    The actual install runs via :func:`maya.utils.executeDeferred`
+    inside the runner module so nothing in this code path can block
+    plugin init even if something goes wrong.  All failures are logged
+    but swallowed.
     """
-    global _inproc_dispatcher, _inproc_pump
-
-    if not _is_interactive():
-        # In batch / mayapy we WANT the subprocess-style behaviour — no pump.
-        return
-
     try:
-        import dcc_mcp_maya  # noqa: PLC0415
-        import dcc_mcp_maya.server as _srv_mod  # noqa: PLC0415
-        from dcc_mcp_maya.inprocess_runner import install_inprocess_dispatch  # noqa: PLC0415
+        from dcc_mcp_maya.inprocess_runner import install_inprocess_dispatch_deferred  # noqa: PLC0415
 
-        srv = _srv_mod._server_instance  # noqa: SLF001
-        if srv is None:
-            logger.warning("_install_inprocess_dispatch: server instance not available yet")
-            return
-
-        skills_dir = Path(dcc_mcp_maya.__file__).resolve().parent / "skills"
-        _inproc_dispatcher, _inproc_pump = install_inprocess_dispatch(
-            maya_server=srv,
-            skills_dir=skills_dir,
-        )
-        logger.info("In-process dispatch installed for skill tools")
-    except Exception as exc:
-        logger.warning("In-process dispatch install failed: %s", exc, exc_info=True)
+        install_inprocess_dispatch_deferred()
+        logger.info("In-process dispatch install scheduled (runs after idle)")
+    except Exception:
+        # Never let this take down the plugin init — log and move on.
+        logger.exception("Could not schedule in-process dispatch install")
 
 
 def _print_startup_info(cfg: dict) -> None:
@@ -391,19 +373,7 @@ def _stop_blocking() -> None:
     which calls handle.shutdown() (blocking).  Only used during plugin
     unload (``uninitializePlugin``), where blocking is acceptable.
     """
-    global _handle, _inproc_dispatcher, _inproc_pump
-
-    # Uninstall the main-thread idle pump first so the scriptJob is
-    # removed cleanly while Maya is still responsive.
-    if _inproc_pump is not None:
-        try:
-            _inproc_pump.uninstall()
-        except Exception as exc:
-            logger.warning("Failed to uninstall MayaUiPump: %s", exc)
-        finally:
-            _inproc_pump = None
-            _inproc_dispatcher = None
-
+    global _handle
     try:
         import dcc_mcp_maya  # noqa: PLC0415
 
